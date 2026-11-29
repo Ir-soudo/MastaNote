@@ -507,6 +507,161 @@ function buildGeminiContents(messages) {
   });
 }
 
+// ==================================================================
+// ASSISTANT — réponse progressive (le texte s'affiche mot à mot, sans attendre la fin)
+// Activée à la demande du client (« stream: true ») : les anciennes versions de l'application gardent la réponse complète.
+// Protocole : une ligne JSON par morceau, {"t":"texte"}, puis {"fin":true} ; en cas de problème en cours de route : {"error":"message"}.
+// Réglage sans code : variable ASSISTANT_REFLEXION (minimal | low | medium | aucune). Plus bas = plus rapide.
+// ==================================================================
+const REFLEXION_ASSISTANT = process.env.ASSISTANT_REFLEXION || 'low';
+let reflexionRefusee = false; // devient vrai si le modèle refuse ce réglage : on s'en passe ensuite
+let rechercheWebRefusee = false; // devient vrai si Google refuse la recherche web (offre gratuite) : on s'en passe ensuite
+
+const CONSIGNE_REPONSE_RAPIDE =
+  "\n\nSois concis : va droit au but, en quelques phrases, et ne développe que si on te le demande. " +
+  "Si l'utilisateur écrit des noms d'élèves ou d'autres données personnelles, rappelle-lui gentiment de ne pas en saisir dans l'assistant.";
+
+function configGenerationRapide() {
+  const config = { maxOutputTokens: 2048 };
+  if (!reflexionRefusee && REFLEXION_ASSISTANT !== 'aucune') config.thinkingConfig = { thinkingLevel: REFLEXION_ASSISTANT };
+  return config;
+}
+
+function ouvrirFluxGemini(corps, signal) {
+  return fetch(GEMINI_API_BASE + '/models/' + GEMINI_MODEL + ':streamGenerateContent?alt=sse', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+    body: JSON.stringify(corps),
+    signal
+  });
+}
+
+// Ouvre le flux, avec les mêmes garde-fous qu'avant : nouvelles tentatives en cas de surcharge (503), repli sans recherche web.
+async function demarrerFluxAssistant(fabriquerCorps, signal) {
+  const essaisMax = GEMINI_MAX_RETRIES_503 + 3;
+  let rechercheActive = ASSISTANT_WEB_LOOKUP && !rechercheWebRefusee;
+  let reponse;
+  for (let essai = 0; essai < essaisMax; essai += 1) {
+    const corps = { ...fabriquerCorps(rechercheActive), generationConfig: configGenerationRapide() };
+    if (rechercheActive) corps.tools = [{ google_search: {} }];
+    reponse = await ouvrirFluxGemini(corps, signal);
+    if (reponse.ok) return reponse;
+    const detail = await reponse.clone().text().catch(() => '');
+    if (reponse.status === 400 && !reflexionRefusee && /thinking/i.test(detail)) {
+      reflexionRefusee = true;
+      console.warn('Réglage de réflexion refusé par le modèle : on continue sans ce réglage.');
+      continue;
+    }
+    if (rechercheActive) {
+      if (/search|ground|tool/i.test(detail)) rechercheWebRefusee = true;
+      rechercheActive = false;
+      console.warn("Recherche web indisponible pour l'assistant, repli sur la base interne. Code : " + reponse.status);
+      continue;
+    }
+    if (reponse.status === 503 && essai < essaisMax - 1) {
+      console.warn('Gemini surchargé (503), nouvelle tentative ' + (essai + 1));
+      await new Promise((resolve) => setTimeout(resolve, 800 * (essai + 1)));
+      continue;
+    }
+    return reponse;
+  }
+  return reponse;
+}
+
+async function fluxAssistantInterne(req, res, messages, context) {
+  const controleur = new AbortController();
+  res.on('close', () => controleur.abort()); // le client a quitté : on arrête Gemini
+  const contents = buildGeminiContents(messages);
+  const fabriquerCorps = (avecWeb) => ({
+    system_instruction: { parts: [{ text: buildAssistantSystemPrompt(context, avecWeb) + CONSIGNE_REPONSE_RAPIDE }] },
+    contents
+  });
+
+  let reponse;
+  try {
+    reponse = await demarrerFluxAssistant(fabriquerCorps, controleur.signal);
+  } catch (err) {
+    if (controleur.signal.aborted) return;
+    console.error("Erreur assistant (ouverture du flux) :", err);
+    res.status(502).json({ error: "Impossible de joindre l'assistant pour le moment. Réessayez dans un instant." });
+    return;
+  }
+  if (!reponse.ok) {
+    const info = await describeGeminiError(reponse, 'assistant');
+    res.status(info.httpStatus).json({ error: info.error, code: info.code, retryAfterSeconds: info.retryAfterSeconds });
+    return;
+  }
+
+  res.status(200);
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+  const ecrire = (objet) => {
+    if (!res.writableEnded && !res.destroyed) res.write(JSON.stringify(objet) + '\n');
+  };
+
+  const decodeur = new TextDecoder();
+  let tampon = '';
+  let morceaux = 0;
+  let raisonFin = '';
+  try {
+    for await (const morceau of reponse.body) {
+      tampon += decodeur.decode(morceau, { stream: true });
+      let fin = tampon.indexOf('\n');
+      while (fin >= 0) {
+        const ligne = tampon.slice(0, fin).replace(/\r$/, '');
+        tampon = tampon.slice(fin + 1);
+        fin = tampon.indexOf('\n');
+        if (ligne.indexOf('data:') !== 0) continue;
+        const brut = ligne.slice(5).trim();
+        if (!brut || brut === '[DONE]') continue;
+        let data = null;
+        try {
+          data = JSON.parse(brut);
+        } catch (e) {
+          continue;
+        }
+        const candidat = data && data.candidates && data.candidates[0];
+        const parties = (candidat && candidat.content && candidat.content.parts) || [];
+        const texte = parties.filter((p) => typeof p.text === 'string' && !p.thought).map((p) => p.text).join('');
+        if (candidat && candidat.finishReason) raisonFin = candidat.finishReason;
+        if (texte) {
+          morceaux += 1;
+          ecrire({ t: texte });
+        }
+      }
+    }
+  } catch (err) {
+    if (!controleur.signal.aborted) {
+      console.error('Interruption du flux assistant :', err);
+      ecrire({ error: 'La réponse a été interrompue. Réessayez.' });
+    }
+  }
+  if (morceaux === 0 && !controleur.signal.aborted) {
+    ecrire({ error: raisonFin === 'MAX_TOKENS' ? 'La réponse a été coupée avant de commencer. Posez la question plus simplement.' : "Désolé, je n'ai pas pu générer de réponse. Réessayez." });
+  }
+  ecrire({ fin: true });
+  res.end();
+}
+
+async function repondreEnContinu(req, res, messages, context) {
+  try {
+    await fluxAssistantInterne(req, res, messages, context);
+  } catch (err) {
+    console.error('Erreur /api/assistant (réponse progressive) :', err);
+    if (res.headersSent) {
+      try {
+        res.end();
+      } catch (e) {
+        /* connexion déjà fermée */
+      }
+    } else {
+      res.status(500).json({ error: "Erreur interne du serveur lors de la génération de la réponse." });
+    }
+  }
+}
+
 app.post('/api/assistant', async (req, res) => {
   try {
     const { messages, context } = req.body;
@@ -519,7 +674,12 @@ app.post('/api/assistant', async (req, res) => {
       return res.status(500).json({ error: "Clé API Gemini non configurée sur le serveur." });
     }
 
-    // Gemini utilise le rôle "model" là où notre frontend utilise "assistant".
+    // Réponse progressive, à la demande du client (les anciennes versions de l'application gardent la réponse complète).
+      if (req.body.stream === true) {
+        return await repondreEnContinu(req, res, messages, context);
+      }
+
+      // Gemini utilise le rôle "model" là où notre frontend utilise "assistant".
     const geminiContents = buildGeminiContents(messages);
 
     let geminiResponse;
