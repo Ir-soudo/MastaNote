@@ -1994,6 +1994,7 @@ Si une information est illisible ou absente, mets une chaîne vide "" pour ce ch
         headers: await getAuthHeaders(),
         body: JSON.stringify({
           messages: payloadMessages,
+            stream: true,
           context: {
             activeTab,
             statutAbonnement: user.statut_abonnement,
@@ -2007,10 +2008,54 @@ Si une information est illisible ou absente, mets une chaîne vide "" pour ce ch
       if (!response.ok) {
         const errData = await response.json().catch(() => ({}));
         throw new Error(errData.error || `Erreur serveur : ${response.status}`);
-      }
+        }
 
-      const data = await response.json();
-      const replyText = typeof data.content === 'string' && data.content.trim()
+        // Réponse progressive : le serveur envoie le texte morceau par morceau (une ligne JSON par morceau)
+        if ((response.headers.get('content-type') || '').includes('ndjson') && response.body) {
+          const lecteur = response.body.getReader();
+          const decodeur = new TextDecoder();
+          let tampon = '';
+          let texte = '';
+          const montrer = () =>
+            setAssistantMessages(prev => {
+              const dernier = prev[prev.length - 1];
+              const suivant = { role: 'assistant', content: texte, streaming: true };
+              return dernier && dernier.streaming ? [...prev.slice(0, -1), suivant] : [...prev, suivant];
+            });
+          try {
+            for (;;) {
+              const { done, value } = await lecteur.read();
+              if (done) break;
+              tampon += decodeur.decode(value, { stream: true });
+              let fin = tampon.indexOf('\n');
+              while (fin >= 0) {
+                const ligne = tampon.slice(0, fin).trim();
+                tampon = tampon.slice(fin + 1);
+                fin = tampon.indexOf('\n');
+                if (!ligne) continue;
+                let evenement = null;
+                try {
+                  evenement = JSON.parse(ligne);
+                } catch (e) {
+                  continue;
+                }
+                if (evenement && typeof evenement.t === 'string') {
+                  texte += evenement.t;
+                  montrer();
+                } else if (evenement && evenement.error) {
+                  throw new Error(evenement.error);
+                }
+              }
+            }
+          } finally {
+            setAssistantMessages(prev => prev.map(m => (m.streaming ? { role: m.role, content: m.content } : m)));
+          }
+          if (!texte.trim()) throw new Error("Désolé, je n'ai pas pu générer de réponse. Réessayez.");
+          return;
+        }
+
+        const data = await response.json();
+        const replyText = typeof data.content === 'string' && data.content.trim()
         ? data.content
         : "Désolé, je n'ai pas pu générer de réponse. Réessayez.";
 
