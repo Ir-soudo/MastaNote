@@ -2,6 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import { creerSecurite, extraireJeton, reglesParDefaut } from './securite.js';
 import { compterLicences, creerCache } from './statistiques.js';
+import { creerMoteurAssistant } from './assistant-moteur.js';
 
 const app = express();
 
@@ -662,6 +663,34 @@ async function repondreEnContinu(req, res, messages, context) {
   }
 }
 
+// ==================================================================
+// ASSISTANT — moteur : réponse progressive, mémoire des questions, plafonds, repli entre les clés (voir assistant-moteur.js)
+// ==================================================================
+const moteurAssistant = creerMoteurAssistant({
+  apiBase: GEMINI_API_BASE,
+  modele: GEMINI_MODEL,
+  construireContenus: buildGeminiContents,
+  construirePrompt: buildAssistantSystemPrompt,
+  identifier: async (req) => {
+    const auth = await verifierJeton(extraireJeton(req));
+    return auth && auth.etat === 'valide' ? auth.uid : '';
+  }
+});
+
+// Point de contrôle réservé à l'administrateur : état des clés (jamais les clés elles-mêmes), mémoire, compteurs.
+app.get('/api/assistant/etat', async (req, res) => {
+  let auth;
+  try {
+    auth = await verifierJeton(extraireJeton(req));
+  } catch (err) {
+    return res.status(503).json({ error: 'Vérification momentanément indisponible.' });
+  }
+  if (!auth || auth.etat !== 'valide' || !ADMIN_UIDS.includes(auth.uid)) {
+    return res.status(403).json({ error: 'Accès réservé.' });
+  }
+  return res.json(moteurAssistant.etat());
+});
+
 app.post('/api/assistant', async (req, res) => {
   try {
     const { messages, context } = req.body;
@@ -676,7 +705,7 @@ app.post('/api/assistant', async (req, res) => {
 
     // Réponse progressive, à la demande du client (les anciennes versions de l'application gardent la réponse complète).
       if (req.body.stream === true) {
-        return await repondreEnContinu(req, res, messages, context);
+        return await (process.env.ASSISTANT_MOTEUR === 'ancien' ? repondreEnContinu : moteurAssistant.repondre)(req, res, messages, context);
       }
 
       // Gemini utilise le rôle "model" là où notre frontend utilise "assistant".

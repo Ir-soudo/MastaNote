@@ -3,7 +3,11 @@
 // limite de requêtes simultanées, repli ordonné entre les clés Gemini (voir gemini-cles.js), délais et annulation.
 // À placer à la racine du dépôt, à côté de server.js et de gemini-cles.js. Aucune dépendance.
 //
-// Protocole de la réponse : une ligne JSON par événement.
+// Format de la réponse, au choix de l'application (champ « format » de la requête) :
+//   « sse »  : text/event-stream, un événement « data: {...} » par morceau et des lignes « : ping » comme signal de vie.
+//              C'est le format que Render recommande pour les réponses en continu : les intermédiaires le laissent passer.
+//   sinon    : une ligne JSON par événement (anciennes versions de l'application), décrite ci-dessous.
+// Événements (en lignes JSON, ou dans « data: » en SSE) :
 //   {"ping":1,"remplissage":"…"}  début immédiat (le remplissage force les intermédiaires à laisser passer le flux)
 //   {"ping":1}                     signal de vie toutes les 8 s tant que la réponse n'a pas commencé
 //   {"t":"texte"}                  un morceau de la réponse
@@ -313,16 +317,19 @@ export function creerMoteurAssistant({
     res.on('close', () => controleur.abort());
 
     // Début immédiat : les en-têtes partent avant que Gemini réponde, et un remplissage force les intermédiaires à laisser passer le flux.
+    // Format « sse » (text/event-stream) à la demande de l'application ; sinon lignes JSON, comme pour les anciennes versions.
+    const sse = Boolean(req && req.body && req.body.format === 'sse');
     res.status(200);
-    res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+    res.setHeader('Content-Type', sse ? 'text/event-stream; charset=utf-8' : 'application/x-ndjson; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('X-Accel-Buffering', 'no');
     if (typeof res.flushHeaders === 'function') res.flushHeaders();
-    const ecrire = (objet) => {
-      if (!res.writableEnded && !res.destroyed) res.write(JSON.stringify(objet) + '\n');
+    const ecrireBrut = (texte) => {
+      if (!res.writableEnded && !res.destroyed) res.write(texte);
     };
-    ecrire({ ping: 1, remplissage: ' '.repeat(2048) });
-    const battement = setInterval(() => ecrire({ ping: 1 }), 8000);
+    const ecrire = (objet) => ecrireBrut(sse ? 'data: ' + JSON.stringify(objet) + '\n\n' : JSON.stringify(objet) + '\n');
+    ecrireBrut(sse ? ': ' + ' '.repeat(2048) + '\n\n' : JSON.stringify({ ping: 1, remplissage: ' '.repeat(2048) }) + '\n');
+    const battement = setInterval(() => ecrireBrut(sse ? ': ping\n\n' : JSON.stringify({ ping: 1 }) + '\n'), 8000);
     if (battement.unref) battement.unref();
 
     async function traiter() {
@@ -773,5 +780,37 @@ if (process.argv.includes('--autotest') && String(process.argv[1] || '').endsWit
     assert.equal(banc.appels.length, 1);
     const b = await poser(banc, 'Question reformulée', 'u1');
     assert.equal(lireTexte(b.ev), 'Réponse après correction, assez longue pour passer.');
+  });
+
+  const evenementsSse = (res) =>
+    res.ecrits
+      .join('')
+      .split('\n\n')
+      .filter((bloc) => bloc.startsWith('data: '))
+      .map((bloc) => JSON.parse(bloc.slice(6)));
+
+  test('format SSE : text/event-stream, commentaire de remplissage, événements « data: », aucun ping JSON', async () => {
+    const banc = creerBanc({ file: [flux(['Réponse ', 'en SSE, assez longue pour être mémorisée.'])] });
+    const res = fausseReponse();
+    await banc.moteur.repondre({ uid: 'u1', body: { format: 'sse' } }, res, question('Comment utiliser le mode SSE ?'), contexte);
+    assert.ok(res.entetes['content-type'].startsWith('text/event-stream'));
+    const brut = res.ecrits.join('');
+    assert.ok(brut.startsWith(': '));
+    assert.ok(brut.split('\n\n')[0].length >= 2000);
+    const evenements = evenementsSse(res);
+    assert.equal(lireTexte(evenements), 'Réponse en SSE, assez longue pour être mémorisée.');
+    assert.equal(evenements[evenements.length - 1].fin, true);
+    assert.ok(!brut.includes('"ping"'));
+    assert.ok(!brut.includes('CLE-A') && !brut.includes('CLE-B'));
+  });
+
+  test('format SSE : les erreurs arrivent aussi en événements « data: », puis la fin du flux', async () => {
+    const banc = creerBanc({ file: [erreur(429, quotaJour), erreur(429, quotaJour)] });
+    const res = fausseReponse();
+    await banc.moteur.repondre({ uid: 'u1', body: { format: 'sse' } }, res, question('Question sans clé disponible'), contexte);
+    const evenements = evenementsSse(res);
+    const message = (evenements.find((e) => e.error) || {}).error;
+    assert.ok(message && message.includes('quota'));
+    assert.equal(evenements[evenements.length - 1].fin, true);
   });
 }
