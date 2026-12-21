@@ -1,29 +1,34 @@
 // ==========================================================
-// MOTEUR DE L'ASSISTANT — réponse progressive, mémoire des questions fréquentes, plafond par utilisateur,
-// limite de requêtes simultanées, repli ordonné entre les clés Gemini (voir gemini-cles.js), délais et annulation.
-// À placer à la racine du dépôt, à côté de server.js et de gemini-cles.js. Aucune dépendance.
+// MOTEUR DE L'ASSISTANT — réponse progressive, chaîne de modèles avec bascule immédiate, mémoire des questions fréquentes,
+// plafond par utilisateur, limite de requêtes simultanées, repli ordonné entre les clés Gemini (voir gemini-cles.js),
+// délais, annulation et mesures. FICHIER COMPLET (version 2) : il remplace entièrement l'ancien assistant-moteur.js.
+// À placer à la racine du dépôt, à côté de server.js et de gemini-cles.js. Aucune dépendance. server.js ne change pas.
+//
+// Voies : une « voie » est un couple (clé, modèle). Ordre de priorité : la clé principale avec chaque modèle de la chaîne,
+// puis la clé de secours (projet PAYANT) avec chaque modèle. Les quotas de Gemini sont par projet ET par modèle.
 //
 // Format de la réponse, au choix de l'application (champ « format » de la requête) :
 //   « sse »  : text/event-stream, un événement « data: {...} » par morceau et des lignes « : ping » comme signal de vie.
-//              C'est le format que Render recommande pour les réponses en continu : les intermédiaires le laissent passer.
-//   sinon    : une ligne JSON par événement (anciennes versions de l'application), décrite ci-dessous.
+//   sinon    : une ligne JSON par événement (anciennes versions de l'application).
 // Événements (en lignes JSON, ou dans « data: » en SSE) :
 //   {"ping":1,"remplissage":"…"}  début immédiat (le remplissage force les intermédiaires à laisser passer le flux)
 //   {"ping":1}                     signal de vie toutes les 8 s tant que la réponse n'a pas commencé
 //   {"t":"texte"}                  un morceau de la réponse
 //   {"error":"message"}            un problème, expliqué en français
 //   {"fin":true}                   fin du flux
-// L'application sait déjà lire « t » et « error » et ignore le reste.
 //
 // Variables d'environnement (toutes facultatives) :
 //   GEMINI_API_KEY                   clé principale
 //   GEMINI_API_KEY_SECOURS           clé de secours d'un projet PAYANT (jamais un second compte gratuit)
+//   ASSISTANT_MODELES                modèles par ordre de priorité, séparés par des virgules
+//                                    (défaut : gemini-3.5-flash-lite, puis le modèle de server.js)
+//   ASSISTANT_REPOS_MODELE_S         repos d'un modèle surchargé ou muet, en secondes (60)
 //   ASSISTANT_CACHE_HEURES           durée de la mémoire des questions, en heures (24 ; 0 = désactivée)
 //   ASSISTANT_CACHE_MAX              nombre maximal de réponses mémorisées (300)
 //   ASSISTANT_QUOTA_PAR_UTILISATEUR  questions par jour et par utilisateur (30 ; 0 = illimité)
 //   ASSISTANT_CONCURRENCE            appels simultanés à Gemini (3)
 //   ASSISTANT_DELAI_FILE_S           attente maximale dans la file (8)
-//   ASSISTANT_DELAI_ENTETE_S         délai avant d'abandonner un essai sans réponse initiale (25)
+//   ASSISTANT_DELAI_ENTETE_S         délai avant d'abandonner un essai sans réponse initiale (15)
 //   ASSISTANT_DELAI_TOTAL_S          durée maximale d'une réponse (90)
 //   ASSISTANT_REFLEXION              minimal | low | medium | high | aucune (low)
 //   ASSISTANT_MAX_SORTIE             longueur maximale de la réponse, en jetons (2048)
@@ -31,6 +36,8 @@
 // Tests intégrés :  node assistant-moteur.js --autotest
 // ==========================================================
 import { analyserErreurGemini, creerReserve, formaterHeureBenin, lireCles } from './gemini-cles.js';
+
+export const MODELE_RAPIDE_PAR_DEFAUT = 'gemini-3.5-flash-lite';
 
 export const CONSIGNE_REPONSE_RAPIDE =
   "\n\nSois concis : va droit au but, en quelques phrases, et ne développe que si on te le demande. " +
@@ -47,11 +54,22 @@ export function lireReglages(env = process.env) {
     quotaUtilisateur: entier(env.ASSISTANT_QUOTA_PAR_UTILISATEUR, 30),
     concurrence: entier(env.ASSISTANT_CONCURRENCE, 3, 1),
     delaiFileMs: entier(env.ASSISTANT_DELAI_FILE_S, 8) * 1000,
-    delaiEnteteMs: entier(env.ASSISTANT_DELAI_ENTETE_S, 25, 1) * 1000,
+    delaiEnteteMs: entier(env.ASSISTANT_DELAI_ENTETE_S, 15, 1) * 1000,
     delaiTotalMs: entier(env.ASSISTANT_DELAI_TOTAL_S, 90, 1) * 1000,
+    reposModeleMs: entier(env.ASSISTANT_REPOS_MODELE_S, 60) * 1000,
     reflexion: ['minimal', 'low', 'medium', 'high', 'aucune'].includes(env.ASSISTANT_REFLEXION) ? env.ASSISTANT_REFLEXION : 'low',
     maxSortieJetons: entier(env.ASSISTANT_MAX_SORTIE, 2048, 64)
   };
+}
+
+/** Chaîne de modèles par ordre de priorité : ASSISTANT_MODELES si elle est définie, sinon le modèle rapide puis celui du serveur. */
+export function lireModeles(env = process.env, modeleServeur = '') {
+  const liste = String(env.ASSISTANT_MODELES || '')
+    .split(',')
+    .map((m) => m.trim())
+    .filter(Boolean);
+  const base = liste.length > 0 ? liste : [MODELE_RAPIDE_PAR_DEFAUT, modeleServeur];
+  return base.filter((m, i) => m && base.indexOf(m) === i);
 }
 
 /**
@@ -196,8 +214,9 @@ function messageErreur(analyse) {
 }
 
 /**
- * Fabrique le moteur. Dépendances à fournir : apiBase, modele, construireContenus(messages), construirePrompt(context, avecWeb).
- * Facultatives : identifier(req) → identifiant de l'utilisateur, env, reglages (surcharge), fetchImpl, journal, maintenant, dormir.
+ * Fabrique le moteur. Dépendances à fournir : apiBase, modele (modèle du serveur), construireContenus(messages),
+ * construirePrompt(context, avecWeb). Facultatives : identifier(req) → identifiant de l'utilisateur, env, reglages (surcharge),
+ * fetchImpl, journal, maintenant, dormir.
  * Renvoie { repondre(req, res, messages, context), etat() }.
  */
 export function creerMoteurAssistant({
@@ -230,16 +249,22 @@ export function creerMoteurAssistant({
     throw new Error('creerMoteurAssistant : apiBase, modele, construireContenus et construirePrompt sont requis.');
   }
   const reg = { ...lireReglages(env), ...surcharge };
-  const reserve = creerReserve({ cles: lireCles(env), maintenant, journal });
+  const modeles = lireModeles(env, modele);
+  const voies = [];
+  for (const c of lireCles(env)) {
+    for (const m of modeles) voies.push({ id: c.id + '/' + m, cle: c.cle, modele: m });
+  }
+  const reserve = creerReserve({ cles: voies.map((v) => ({ id: v.id, cle: v.cle })), maintenant, journal });
   const cache = creerCache({ ttlMs: reg.cacheHeures * 3600 * 1000, max: reg.cacheMax, maintenant });
   const quotaUtilisateur = creerQuotaUtilisateur({ max: reg.quotaUtilisateur, maintenant });
   const semaphore = creerSemaphore(reg.concurrence);
   const compteurs = { questions: 0, memoire: 0, appelsGemini: 0, echecsGemini: 0, limitesUtilisateur: 0, fileSaturee: 0 };
-  let reflexionRefusee = false; // devient vrai si le modèle refuse le réglage de réflexion : on s'en passe ensuite
+  const thinkingRefuse = new Set(); // modèles qui refusent le réglage de réflexion : on s'en passe pour eux
+  const repos = new Map(); // voie → instant jusqu'auquel elle se repose (modèle surchargé, muet ou introuvable)
 
-  function configGeneration(avecReflexion) {
+  function configGeneration(modeleVoie) {
     const config = { maxOutputTokens: reg.maxSortieJetons };
-    if (avecReflexion) config.thinkingConfig = { thinkingLevel: reg.reflexion };
+    if (reg.reflexion !== 'aucune' && !thinkingRefuse.has(modeleVoie)) config.thinkingConfig = { thinkingLevel: reg.reflexion };
     return config;
   }
 
@@ -254,25 +279,71 @@ export function creerMoteurAssistant({
     return 'ip:' + String(entete).split(',')[0].trim();
   }
 
-  // Ouvre le flux auprès de Gemini, avec repli entre les clés et essais bornés. Renvoie { reponse, tentative, liaison }, { annule } ou { erreur }.
+  const idsEnRepos = () => {
+    const t = maintenant();
+    const ids = new Set();
+    for (const [id, jusqua] of repos) if (jusqua > t) ids.add(id);
+    return ids;
+  };
+
+  // Première voie disponible, hors celles qui ont déjà échoué pour cette question et hors celles qui se reposent ;
+  // si rien d'autre n'existe, une voie au repos vaut mieux qu'aucune.
+  function choisirVoie(echoues) {
+    const exclues = new Set([...echoues, ...idsEnRepos()]);
+    return reserve.choisir(exclues) || reserve.choisir(echoues);
+  }
+
+  // Décide quoi faire après un échec : 'suivante' (autre voie), 'reessayer' (même voie) ou 'abandonner'.
+  async function apresEchec(voie, analyse, echoues, signal) {
+    const decision = reserve.signalerEchec(voie.id, analyse);
+    const autreDisponible = () => reserve.etat().some((e) => e.id !== voie.id && e.etat === 'disponible' && !echoues.has(e.id));
+    if (decision.action === 'abandonner') {
+      // Modèle introuvable (404) : propre à ce modèle, on passe au suivant ; une autre erreur 400 concerne la demande elle-même.
+      if (analyse.statut === 404) {
+        repos.set(voie.id, maintenant() + 10 * 60 * 1000);
+        echoues.add(voie.id);
+        return autreDisponible() ? 'suivante' : 'abandonner';
+      }
+      return 'abandonner';
+    }
+    if (decision.action === 'autre-cle') {
+      echoues.add(voie.id); // la voie est en pause (quota, authentification)
+      return 'suivante';
+    }
+    // Surcharge, pas de réponse ou autre : s'il existe une autre voie, on y passe tout de suite et celle-ci se repose ;
+    // sinon, un nouvel essai après une courte attente.
+    if (autreDisponible()) {
+      repos.set(voie.id, maintenant() + reg.reposModeleMs);
+      echoues.add(voie.id);
+      return 'suivante';
+    }
+    await dormir(decision.attenteMs, signal);
+    return 'reessayer';
+  }
+
+  // Ouvre le flux auprès de Gemini, avec bascule entre les voies et essais bornés. Renvoie { reponse, tentative, liaison, voie },
+  // { annule } ou { erreur }.
   async function ouvrirFlux(corps, signal) {
-    const essaisMax = 5;
+    const essaisMax = Math.min(6, voies.length * 2 + 2);
+    const echoues = new Set();
     let derniere = null;
     for (let essai = 0; essai < essaisMax; essai += 1) {
-      const choix = reserve.choisir();
+      const choix = choisirVoie(echoues);
       if (!choix) break;
+      const voie = voies.find((v) => v.id === choix.id);
       const tentative = new AbortController();
       const liaison = () => tentative.abort();
       signal.addEventListener('abort', liaison, { once: true });
+      const debut = Date.now();
       const minuteurEntete = setTimeout(() => tentative.abort(), reg.delaiEnteteMs);
       if (minuteurEntete.unref) minuteurEntete.unref();
       let reponse;
       try {
         compteurs.appelsGemini += 1;
-        reponse = await fetchImpl(apiBase + '/models/' + modele + ':streamGenerateContent?alt=sse', {
+        reponse = await fetchImpl(apiBase + '/models/' + voie.modele + ':streamGenerateContent?alt=sse', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': choix.cle },
-          body: JSON.stringify({ ...corps, generationConfig: configGeneration(!reflexionRefusee && reg.reflexion !== 'aucune') }),
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': voie.cle },
+          body: JSON.stringify({ ...corps, generationConfig: configGeneration(voie.modele) }),
           signal: tentative.signal
         });
       } catch (err) {
@@ -281,31 +352,32 @@ export function creerMoteurAssistant({
         if (signal.aborted) return { annule: true };
         compteurs.echecsGemini += 1;
         derniere = analyserErreurGemini(0, '');
-        const decision = reserve.signalerEchec(choix.id, derniere);
-        if (decision.action === 'reessayer') await dormir(decision.attenteMs, signal);
+        journal.warn('[assistant] ' + voie.id + ' : pas de réponse après ' + (Date.now() - debut) + ' ms (' + ((err && err.name) || 'erreur') + ')');
+        const suite = await apresEchec(voie, derniere, echoues, signal);
+        if (suite === 'abandonner') return { erreur: messageErreur(derniere) };
         continue;
       }
       clearTimeout(minuteurEntete);
       if (reponse.ok) {
-        reserve.signalerSucces(choix.id);
-        return { reponse, tentative, liaison };
+        reserve.signalerSucces(voie.id);
+        journal.log('[assistant] ' + voie.id + ' : en-têtes reçus après ' + (Date.now() - debut) + ' ms');
+        return { reponse, tentative, liaison, voie };
       }
       signal.removeEventListener('abort', liaison);
       const texteErreur = await reponse.text().catch(() => '');
-      if (reponse.status === 400 && !reflexionRefusee && /thinking/i.test(texteErreur)) {
-        reflexionRefusee = true;
-        journal.warn("[assistant] Le modèle refuse le réglage de réflexion : on continue sans ce réglage.");
+      if (reponse.status === 400 && !thinkingRefuse.has(voie.modele) && /thinking/i.test(texteErreur)) {
+        thinkingRefuse.add(voie.modele);
+        journal.warn('[assistant] Le modèle ' + voie.modele + ' refuse le réglage de réflexion : on continue sans ce réglage.');
         continue;
       }
       const analyse = analyserErreurGemini(reponse.status, texteErreur, reponse.headers && reponse.headers.get ? reponse.headers.get('retry-after') : null);
       derniere = analyse;
       compteurs.echecsGemini += 1;
       journal.warn(
-        '[assistant] Gemini a refusé la demande : ' + analyse.categorie + ' (' + analyse.statut + ')' + (analyse.quotaId ? ', limite ' + analyse.quotaId : '') + (analyse.message ? ' — ' + analyse.message : '')
+        '[assistant] ' + voie.id + ' : Gemini a refusé la demande : ' + analyse.categorie + ' (' + analyse.statut + ')' + (analyse.quotaId ? ', limite ' + analyse.quotaId : '') + (analyse.message ? ' — ' + analyse.message : '')
       );
-      const decision = reserve.signalerEchec(choix.id, analyse);
-      if (decision.action === 'abandonner') return { erreur: messageErreur(analyse) };
-      if (decision.action === 'reessayer') await dormir(decision.attenteMs, signal);
+      const suite = await apresEchec(voie, analyse, echoues, signal);
+      if (suite === 'abandonner') return { erreur: messageErreur(analyse) };
     }
     return { erreur: reserve.toutesIndisponibles() ? reserve.messageAttente() : messageErreur(derniere) };
   }
@@ -368,6 +440,7 @@ export function creerMoteurAssistant({
           system_instruction: { parts: [{ text: construirePrompt(context, false) + CONSIGNE_REPONSE_RAPIDE }] },
           contents: construireContenus(messages)
         };
+        const tDebut = Date.now();
         const ouverture = await ouvrirFlux(corps, signal);
         if (ouverture.annule) return;
         if (ouverture.erreur) {
@@ -382,6 +455,7 @@ export function creerMoteurAssistant({
         let raisonFin = '';
         let interrompu = false;
         let delaiTotal = false;
+        let premierMs = null;
         const minuteurTotal = setTimeout(() => {
           delaiTotal = true;
           ouverture.tentative.abort();
@@ -409,6 +483,7 @@ export function creerMoteurAssistant({
               const extrait = parties.filter((p) => typeof p.text === 'string' && !p.thought).map((p) => p.text).join('');
               if (candidat && candidat.finishReason) raisonFin = candidat.finishReason;
               if (extrait) {
+                if (premierMs === null) premierMs = Date.now() - tDebut;
                 texte += extrait;
                 ecrire({ t: extrait });
               }
@@ -422,6 +497,9 @@ export function creerMoteurAssistant({
           clearTimeout(minuteurTotal);
           signal.removeEventListener('abort', ouverture.liaison);
         }
+        journal.log(
+          '[assistant] ' + ouverture.voie.id + ' : premier mot après ' + (premierMs === null ? 'aucun' : premierMs + ' ms') + ', total ' + (Date.now() - tDebut) + ' ms, ' + texte.length + ' caractères'
+        );
         if (!texte) {
           quotaUtilisateur.rembourser(idUtilisateur);
           if (!interrompu) {
@@ -456,10 +534,12 @@ export function creerMoteurAssistant({
 
   function etat() {
     return {
+      modeles,
       cles: reserve.etat(),
       cache: cache.stats(),
       compteurs: { ...compteurs },
-      reflexionRefusee,
+      reflexionRefusee: [...thinkingRefuse],
+      repos: [...idsEnRepos()],
       concurrence: { actifs: semaphore.actifs(), enAttente: semaphore.enAttente(), max: reg.concurrence },
       reglages: { ...reg }
     };
@@ -499,6 +579,8 @@ if (process.argv.includes('--autotest') && String(process.argv[1] || '').endsWit
       ]
     }
   };
+  const pendu = (options) =>
+    new Promise((_, rejeter) => options.signal.addEventListener('abort', () => rejeter(Object.assign(new Error('abandon'), { name: 'AbortError' }))));
 
   const fausseReponse = () => {
     const ecouteurs = {};
@@ -524,6 +606,8 @@ if (process.argv.includes('--autotest') && String(process.argv[1] || '').endsWit
   const question = (texte) => [{ role: 'user', content: texte }];
   const lireTexte = (ev) => ev.filter((e) => typeof e.t === 'string').map((e) => e.t).join('');
   const lireErreur = (ev) => (ev.find((e) => e.error) || {}).error;
+  const modeleDe = (appel) => (appel.url.match(/\/models\/([^:]+):/) || [])[1];
+  const deuxModeles = { ASSISTANT_MODELES: 'modele-a,modele-b', GEMINI_API_KEY_SECOURS: '' };
 
   const creerBanc = ({ file = [], env = {}, reglages = {} } = {}) => {
     const appels = [];
@@ -536,7 +620,7 @@ if (process.argv.includes('--autotest') && String(process.argv[1] || '').endsWit
       return typeof suivant === 'function' ? suivant(options) : suivant;
     };
     const moteur = creerMoteurAssistant({
-      env: { GEMINI_API_KEY: 'CLE-A', GEMINI_API_KEY_SECOURS: 'CLE-B', ...env },
+      env: { GEMINI_API_KEY: 'CLE-A', GEMINI_API_KEY_SECOURS: 'CLE-B', ASSISTANT_MODELES: 'modele-test', ...env },
       reglages,
       fetchImpl,
       journal: { warn() {}, error() {}, log() {} },
@@ -630,15 +714,22 @@ if (process.argv.includes('--autotest') && String(process.argv[1] || '').endsWit
     assert.equal(d.quotaUtilisateur, 30);
     assert.equal(d.concurrence, 3);
     assert.equal(d.reflexion, 'low');
-    assert.equal(d.delaiEnteteMs, 25000);
+    assert.equal(d.delaiEnteteMs, 15000);
     assert.equal(d.delaiTotalMs, 90000);
+    assert.equal(d.reposModeleMs, 60000);
     const x = lireReglages({ ASSISTANT_CACHE_HEURES: '0', ASSISTANT_QUOTA_PAR_UTILISATEUR: 'abc', ASSISTANT_CONCURRENCE: '0', ASSISTANT_REFLEXION: 'nimporte', ASSISTANT_DELAI_ENTETE_S: '-5' });
     assert.equal(x.cacheHeures, 0);
     assert.equal(x.quotaUtilisateur, 30);
     assert.equal(x.concurrence, 3);
     assert.equal(x.reflexion, 'low');
-    assert.equal(x.delaiEnteteMs, 25000);
+    assert.equal(x.delaiEnteteMs, 15000);
     assert.equal(lireReglages({ ASSISTANT_REFLEXION: 'aucune' }).reflexion, 'aucune');
+  });
+
+  test('chaîne de modèles : valeur par défaut, variable ASSISTANT_MODELES, doublons et valeurs vides', () => {
+    assert.deepEqual(lireModeles({}, 'gemini-3.8-flash'), ['gemini-3.5-flash-lite', 'gemini-3.8-flash']);
+    assert.deepEqual(lireModeles({ ASSISTANT_MODELES: ' a , b ,a ,, ' }, 'x'), ['a', 'b']);
+    assert.deepEqual(lireModeles({}, 'gemini-3.5-flash-lite'), ['gemini-3.5-flash-lite']);
   });
 
   test('flux : réponse en morceaux dès le début, puis mémorisée (la deuxième fois, aucun appel)', async () => {
@@ -688,14 +779,24 @@ if (process.argv.includes('--autotest') && String(process.argv[1] || '').endsWit
     assert.equal(banc.appels.length, 3);
   });
 
-  test('surcharge (503) : un nouvel essai sur la même clé', async () => {
-    const banc = creerBanc({ file: [erreur(503, { error: { code: 503, status: 'UNAVAILABLE', message: 'overloaded' } }), flux(['Réponse obtenue au deuxième essai, assez longue.'])] });
+  test('surcharge (503) avec une seule voie : un nouvel essai sur la même clé', async () => {
+    const banc = creerBanc({
+      env: { GEMINI_API_KEY_SECOURS: '' },
+      file: [erreur(503, { error: { code: 503, status: 'UNAVAILABLE', message: 'overloaded' } }), flux(['Réponse obtenue au deuxième essai, assez longue.'])]
+    });
     const a = await poser(banc, 'Que veut dire Perfectionnement ?');
     assert.deepEqual(banc.appels.map((x) => x.cle), ['CLE-A', 'CLE-A']);
     assert.equal(lireTexte(a.ev), 'Réponse obtenue au deuxième essai, assez longue.');
   });
 
-  test('réflexion refusée par le modèle : on réessaie sans ce réglage, sans pénaliser la clé', async () => {
+  test('surcharge (503) avec une autre voie disponible : on y passe tout de suite', async () => {
+    const banc = creerBanc({ file: [erreur(503, { error: { code: 503, status: 'UNAVAILABLE', message: 'overloaded' } }), flux(['Réponse de la voie suivante, assez longue pour passer.'])] });
+    const a = await poser(banc, 'Que veut dire Perfectionnement ?');
+    assert.deepEqual(banc.appels.map((x) => x.cle), ['CLE-A', 'CLE-B']);
+    assert.equal(lireTexte(a.ev), 'Réponse de la voie suivante, assez longue pour passer.');
+  });
+
+  test('réflexion refusée par un modèle : on réessaie sans ce réglage, sans pénaliser la clé', async () => {
     const banc = creerBanc({
       file: [erreur(400, { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'thinking_level is not supported by this model' } }), flux(['Réponse sans réglage de réflexion, assez longue.'])]
     });
@@ -703,7 +804,7 @@ if (process.argv.includes('--autotest') && String(process.argv[1] || '').endsWit
     assert.equal(banc.appels.length, 2);
     assert.ok(banc.appels[0].corps.generationConfig.thinkingConfig);
     assert.equal(banc.appels[1].corps.generationConfig.thinkingConfig, undefined);
-    assert.equal(banc.moteur.etat().reflexionRefusee, true);
+    assert.deepEqual(banc.moteur.etat().reflexionRefusee, ['modele-test']);
     assert.equal(banc.moteur.etat().cles[0].etat, 'disponible');
     assert.equal(lireTexte(a.ev), 'Réponse sans réglage de réflexion, assez longue.');
     banc.file.push(flux(['Une autre réponse, elle aussi assez longue.']));
@@ -761,13 +862,11 @@ if (process.argv.includes('--autotest') && String(process.argv[1] || '').endsWit
     assert.equal(lireTexte(f.ev), 'Réponse après renouvellement, assez longue pour passer.');
   });
 
-  test('en-tête trop lent : l\'essai est abandonné, puis un message clair, sans blocage', async () => {
-    const pendu = (options) =>
-      new Promise((_, rejeter) => options.signal.addEventListener('abort', () => rejeter(Object.assign(new Error('abandon'), { name: 'AbortError' }))));
-    const banc = creerBanc({ reglages: { delaiEnteteMs: 20 }, file: [pendu, pendu, pendu, pendu, pendu] });
+  test('en-tête trop lent partout : les essais sont abandonnés, puis un message clair, sans blocage', async () => {
+    const banc = creerBanc({ reglages: { delaiEnteteMs: 20 }, file: [pendu, pendu, pendu, pendu, pendu, pendu] });
     const a = await poser(banc, 'Une question qui reste sans réponse');
     assert.ok(lireErreur(a.ev));
-    assert.ok(banc.appels.length >= 3 && banc.appels.length <= 5);
+    assert.ok(banc.appels.length >= 3 && banc.appels.length <= 6);
   });
 
   test('mauvaise requête : aucune bascule, message de reformulation, crédit rendu', async () => {
@@ -780,6 +879,65 @@ if (process.argv.includes('--autotest') && String(process.argv[1] || '').endsWit
     assert.equal(banc.appels.length, 1);
     const b = await poser(banc, 'Question reformulée', 'u1');
     assert.equal(lireTexte(b.ev), 'Réponse après correction, assez longue pour passer.');
+  });
+
+  test('modèles : le premier est surchargé (503), le second répond ; le premier se repose, puis revient', async () => {
+    const banc = creerBanc({
+      env: deuxModeles,
+      file: [erreur(503, { error: { code: 503, status: 'UNAVAILABLE', message: 'This model is currently experiencing high demand.' } }), flux(['Réponse du second modèle, assez longue pour être mémorisée.'])]
+    });
+    const a = await poser(banc, 'Première question sur les modèles');
+    assert.equal(lireTexte(a.ev), 'Réponse du second modèle, assez longue pour être mémorisée.');
+    assert.deepEqual(banc.appels.map(modeleDe), ['modele-a', 'modele-b']);
+    banc.file.push(flux(['Deuxième réponse du second modèle, assez longue.']));
+    await poser(banc, 'Deuxième question sur les modèles');
+    assert.deepEqual(banc.appels.map(modeleDe), ['modele-a', 'modele-b', 'modele-b']);
+    banc.h.avancer(61000);
+    banc.file.push(flux(['Troisième réponse, cette fois du premier modèle revenu.']));
+    await poser(banc, 'Troisième question sur les modèles');
+    assert.deepEqual(banc.appels.map(modeleDe), ['modele-a', 'modele-b', 'modele-b', 'modele-a']);
+  });
+
+  test('modèles : sans réponse du premier dans le délai, bascule immédiate sur le second', async () => {
+    const banc = creerBanc({
+      env: deuxModeles,
+      reglages: { delaiEnteteMs: 20 },
+      file: [pendu, flux(['Réponse du second modèle après un délai dépassé, assez longue.'])]
+    });
+    const a = await poser(banc, 'Question avec un premier modèle muet');
+    assert.deepEqual(banc.appels.map(modeleDe), ['modele-a', 'modele-b']);
+    assert.equal(lireTexte(a.ev), 'Réponse du second modèle après un délai dépassé, assez longue.');
+  });
+
+  test('modèle introuvable (404) : mis de côté, le suivant répond', async () => {
+    const banc = creerBanc({
+      env: deuxModeles,
+      file: [erreur(404, { error: { code: 404, status: 'NOT_FOUND', message: 'models/modele-a is not found' } }), flux(['Réponse du modèle suivant, assez longue pour être mémorisée.'])]
+    });
+    const a = await poser(banc, 'Question avec un premier modèle introuvable');
+    assert.deepEqual(banc.appels.map(modeleDe), ['modele-a', 'modele-b']);
+    assert.equal(lireTexte(a.ev), 'Réponse du modèle suivant, assez longue pour être mémorisée.');
+    banc.file.push(flux(['Suite directe sur le modèle suivant, assez longue.']));
+    await poser(banc, 'Deuxième question, premier modèle toujours de côté');
+    assert.deepEqual(banc.appels.map(modeleDe), ['modele-a', 'modele-b', 'modele-b']);
+    banc.h.avancer(9 * 60 * 1000);
+    banc.file.push(flux(['Encore le modèle suivant, assez longue pour passer.']));
+    await poser(banc, 'Troisième question, avant la fin de la mise de côté');
+    assert.equal(modeleDe(banc.appels[3]), 'modele-b');
+  });
+
+  test('quota du jour sur un modèle : l\'autre modèle de la même clé reste utilisable', async () => {
+    const banc = creerBanc({
+      env: deuxModeles,
+      file: [erreur(429, quotaJour), flux(['Réponse du second modèle malgré le quota du premier, assez longue.'])]
+    });
+    const a = await poser(banc, 'Question quand le premier modèle a épuisé son quota');
+    assert.deepEqual(banc.appels.map(modeleDe), ['modele-a', 'modele-b']);
+    const etat = banc.moteur.etat();
+    assert.equal(etat.cles[0].raison, 'quota-jour');
+    assert.equal(etat.cles[0].etat, 'en pause');
+    assert.equal(etat.cles[1].etat, 'disponible');
+    assert.equal(lireTexte(a.ev), 'Réponse du second modèle malgré le quota du premier, assez longue.');
   });
 
   const evenementsSse = (res) =>
