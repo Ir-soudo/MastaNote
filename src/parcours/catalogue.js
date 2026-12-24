@@ -44,14 +44,14 @@ export const ETAPES = {
     },
     bouton: 'Importer la liste',
     cible: { onglet: 'eleves', action: 'importer-liste' },
-    secours: "Le fichier n'est pas reconnu ? Vérifiez qu'il vient bien d'EducMaster et qu'il n'a pas été modifié. Sinon, ajoutez les élèves un par un."
+    secours: "Le fichier n'est pas reconnu ? Les formats acceptés sont .xlsx, .xls, .csv et .txt. Vérifiez qu'il vient bien d'EducMaster et qu'il n'a pas été modifié. Sinon, ajoutez les élèves un par un."
   },
   scanner: {
     libelle: 'Scanner vos feuilles de notes',
     phrase: "Photographiez vos feuilles, relisez ce que l'application a lu, corrigez si besoin, puis enregistrez les notes.",
     prerequis: ['importer-liste'],
-    blocage: 'doux',
-    raisonBlocage: "Il est recommandé de charger d'abord la liste de votre classe.",
+    blocage: 'dur',
+    raisonBlocage: "Chargez d'abord la liste de votre classe : la saisie et le scan ne s'ouvrent que lorsque la classe a des élèves.",
     enCours: (ctx) => Boolean(ctx && ctx.scan && (ctx.scan.statut === 'analyzing' || ctx.scan.statut === 'review')),
     evenement: 'scan-applique',
     bouton: 'Ouvrir le scanner',

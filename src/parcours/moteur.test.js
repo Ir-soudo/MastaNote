@@ -35,8 +35,9 @@ test('nouvel utilisateur sans classe : tout commence au téléchargement de la l
   assert.equal(importer.passageLibre, false);
   assert.deepEqual(importer.bloquantes, ['creer-classe']);
   const scanner = etape(ev, 'scanner');
-  assert.equal(scanner.passageLibre, true);
-  assert.ok(scanner.raisonBlocage.includes('recommandé'));
+  assert.equal(scanner.passageLibre, false);
+  assert.ok(scanner.raisonBlocage.includes('élèves'));
+  assert.equal(etape(ev, 'exporter').passageLibre, true);
 });
 
 test('étape manuelle : la confirmation de l\'utilisateur la valide et fait avancer', () => {
