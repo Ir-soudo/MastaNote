@@ -9,6 +9,8 @@ import StudioPhotos, { STUDIO_PHOTO_ACTIVE } from './photos/StudioPhotos';
 import { Camera as IconeStudioPhoto } from 'lucide-react';
 import { Share2 as IconeAffiliation } from 'lucide-react';
 import CloudBackupCard from './cloud/CloudBackupCard';
+import PanneauParcours from './parcours/PanneauParcours';
+import { useParcours } from './parcours/useParcours';
 import {
   BookOpen, Users, Plus, Download, Mic, MicOff, CheckCircle, CreditCard,
   TrendingUp, Award, AlertTriangle, FileSpreadsheet, Trash2, ChevronRight,
@@ -687,9 +689,58 @@ function MastaNoteApp() {
     const handleUpdateAvailable = (e) => {
       setUpdateInfo({ activateUpdate: e.detail.activateUpdate });
     };
+    const memorisee = (window as any).__mastanoteMiseAJour;
+    if (memorisee) setUpdateInfo({ activateUpdate: memorisee.activateUpdate });
     window.addEventListener('mastanote-update-available', handleUpdateAvailable);
     return () => window.removeEventListener('mastanote-update-available', handleUpdateAvailable);
   }, []);
+
+  // --- PARCOURS GUIDÉS : visibles seulement si VITE_PARCOURS est activé (voir src/parcours/) ---
+  const parcoursGuides = useParcours({
+    classes,
+    selectedClassId,
+    trialClassId: TRIAL_CLASS_ID,
+    abonnement: user.statut_abonnement,
+    scanStatus,
+    cleStockage: storageKeyFor(authUser?.uid) + ':parcours'
+  });
+  const agirParcoursGuides = (etape) => {
+    const cible = etape && etape.cible;
+    if (!cible) return;
+    const visee = parcoursGuides.classeVisee;
+    const changementDeClasse = Boolean(visee && !visee.selectionnee);
+    if (changementDeClasse) {
+      setSelectedClassId(visee.id);
+      setCurrentSaisieIndex(0);
+    }
+    parcoursGuides.noterEtape(etape.id);
+    if (cible.action === 'creer-classe') {
+      goToTab('eleves');
+      setShowAddClassModal(true);
+      return;
+    }
+    if (cible.action === 'importer-liste') {
+      goToTab('eleves');
+      triggerNotif("Dans « Élèves », choisissez le fichier EducMaster à importer.", 'success');
+      return;
+    }
+    if (cible.action === 'exporter-educmaster') {
+      if (changementDeClasse) {
+        triggerNotif("Classe « " + visee.nom + " » sélectionnée. Touchez de nouveau « Exporter ».", 'success');
+        return;
+      }
+      exportToEducMaster();
+      return;
+    }
+    if (cible.onglet) {
+      if (changementDeClasse) {
+        setActiveTab(cible.onglet);
+        setMenuOpen(false);
+      } else {
+        goToTab(cible.onglet);
+      }
+    }
+  };
 
   useEffect(() => {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -1232,6 +1283,7 @@ function MastaNoteApp() {
       setUser(prev => ({ ...prev, exportUsed: true }));
     }
 
+    parcoursGuides.evenement('export-educmaster', selectedClassId);
     triggerNotif(
       `Fichier Excel (.xlsx) EducMaster généré avec succès !${perfCorrected > 0 ? ` ${perfCorrected} perfectionnement(s) ramené(s) à 0 (note inférieure à ${PERF_MIN_NOTE}/20).` : ''}`,
       'success'
@@ -1654,6 +1706,7 @@ function MastaNoteApp() {
       return { ...prev, [selectedClassId]: classData };
     });
 
+    parcoursGuides.evenement('scan-applique', selectedClassId);
     const nbMatieres = new Set(writes.map(w => w.mid)).size;
     triggerNotif(`${writes.length} note(s) enregistrée(s) sur ${nbMatieres} matière(s).`, 'success');
     resetScan();
@@ -2669,6 +2722,14 @@ Si une information est illisible ou absente, mets une chaîne vide "" pour ce ch
         {/* ---------------- TABLEAU DE BORD ---------------- */}
         {activeTab === 'dashboard' && (
           <div className="space-y-5">
+            {parcoursGuides.actif && parcoursGuides.evaluations.length > 0 && (
+              <PanneauParcours
+                evaluations={parcoursGuides.evaluations}
+                onAction={agirParcoursGuides}
+                onConfirmer={parcoursGuides.confirmer}
+                onReinitialiser={parcoursGuides.reinitialiser}
+              />
+            )}
             <div className="bg-gradient-to-br from-indigo-950 via-slate-900 to-slate-950 border border-indigo-500/20 rounded-3xl p-5 sm:p-6 relative overflow-hidden shadow-xl">
               <div className="absolute top-0 right-0 p-4 opacity-5 pointer-events-none">
                 <FileSpreadsheet className="w-64 h-64" />
@@ -3886,6 +3947,7 @@ Si une information est illisible ou absente, mets une chaîne vide "" pour ce ch
                 onClick={() => {
                   if (confirm("Voulez-vous vraiment réinitialiser l'application ? Cette action est irréversible.")) {
                     localStorage.removeItem(storageKeyFor(authUser?.uid));
+                      parcoursGuides.toutReinitialiser();
                     setClasses([{ id: 'class-1', nom: 'CM2 Émeraude', niveau: 'CM2', eleves: ELEVES_INITIAL_CM2 }]);
                     setNotes({});
                     setSelectedClassId('class-1');

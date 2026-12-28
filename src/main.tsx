@@ -23,9 +23,22 @@ createRoot(document.getElementById('root')!).render(
 
 const updateSW = registerSW({
   onNeedRefresh() {
-    window.dispatchEvent(new CustomEvent('mastanote-update-available', {
-      detail: { activateUpdate: () => updateSW(true) }
-    }));
+    // La mise à jour en attente est aussi mémorisée : l'écran la retrouve même s'il se met à l'écoute après l'événement.
+    const miseAJour = { activateUpdate: () => updateSW(true) };
+    (window as any).__mastanoteMiseAJour = miseAJour;
+    window.dispatchEvent(new CustomEvent('mastanote-update-available', { detail: miseAJour }));
+  },
+  onRegisteredSW(_adresse, registration) {
+    // Cherche une nouvelle version toute seule : toutes les 30 minutes, au retour sur l'application et au retour du réseau.
+    if (!registration) return;
+    const chercher = () => {
+      registration.update().catch(() => {});
+    };
+    setInterval(chercher, 30 * 60 * 1000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') chercher();
+    });
+    window.addEventListener('online', chercher);
   },
   onOfflineReady() {
     console.log('MastaNote AI+ est prête pour une utilisation hors-ligne.');
