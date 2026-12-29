@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CATALOGUE } from './catalogue.js';
 import { construireContexte } from './adaptateur.js';
 import { fusionnerConfirmations } from './fusion.js';
+import { parcoursActifs } from './activation.js';
 import {
   chargerProgressions,
   cleProgression,
@@ -13,8 +14,14 @@ import {
   sauverProgressions
 } from './moteur.js';
 
-// Interrupteur : les parcours ne s'affichent que si VITE_PARCOURS vaut true, 1, on ou oui au moment de la construction du site.
-export const PARCOURS_ACTIF = /^(1|true|on|oui|yes)$/i.test(String(import.meta.env.VITE_PARCOURS || ''));
+// Interrupteur : visibles pour tous si VITE_PARCOURS vaut true, 1, on ou oui à la construction du site ;
+// sinon seulement sur l'appareil où l'on a ouvert l'adresse avec ?parcours=1 (?parcours=0 les éteint).
+const DRAPEAU_BUILD = /^(1|true|on|oui|yes)$/i.test(String(import.meta.env.VITE_PARCOURS || ''));
+export const PARCOURS_ACTIF = parcoursActifs({
+  drapeauBuild: DRAPEAU_BUILD,
+  recherche: typeof window !== 'undefined' ? window.location.search : '',
+  stockage: stockageLocal()
+});
 
 function stockageLocal() {
   try {
