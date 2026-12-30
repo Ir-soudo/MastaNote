@@ -9,7 +9,7 @@ const DEMO = 'class-1';
 const eleves = (n) => Array.from({ length: n }, (_, i) => ({ id: String(i + 1) }));
 const demo = (n) => ({ id: DEMO, nom: 'CM2 Émeraude', niveau: 'CM2', eleves: eleves(n) });
 const vraie = (id, n) => ({ id, nom: 'Ma classe', niveau: 'CE2', eleves: eleves(n) });
-const parcours = CATALOGUE.parcours[0];
+const parcours = CATALOGUE.parcours.find((p) => p.id === 'saisie-scan');
 const evaluer = (ctx) => evaluerParcours(parcours, CATALOGUE.etapes, ctx, null);
 
 test('mode essai : la classe d\'exemple compte', () => {

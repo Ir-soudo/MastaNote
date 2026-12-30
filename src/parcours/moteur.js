@@ -127,7 +127,7 @@ export function evaluerParcours(parcours, registre, ctx, progression) {
 
   const manquants = (id) => {
     const pre = Array.isArray(reg[id].prerequis) ? reg[id].prerequis : [];
-    return pre.filter((p) => possede(reg, p) && p !== id && !atteint(p, id, new Set()) && !estSatisfaite(p));
+    return pre.filter((p) => possede(reg, p) && ids.indexOf(p) !== -1 && p !== id && !atteint(p, id, new Set()) && !estSatisfaite(p));
   };
 
   const etapes = ids.map((id, index) => {
@@ -168,7 +168,8 @@ export function evaluerParcours(parcours, registre, ctx, progression) {
     termines,
     total: etapes.length,
     pourcentage: etapes.length > 0 ? Math.round((termines * 100) / etapes.length) : 0,
-    complet: etapes.length > 0 && termines === etapes.length
+    complet: etapes.length > 0 && termines === etapes.length,
+    reinitialisable: ids.some((id) => Boolean(reg[id].evenement))
   };
 }
 

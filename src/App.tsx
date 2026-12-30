@@ -702,6 +702,7 @@ function MastaNoteApp() {
     trialClassId: TRIAL_CLASS_ID,
     abonnement: user.statut_abonnement,
     scanStatus,
+    notes,
     cleStockage: storageKeyFor(authUser?.uid) + ':parcours'
   });
   const agirParcoursGuides = (etape) => {
@@ -905,6 +906,7 @@ function MastaNoteApp() {
       };
     });
 
+    if (finalNote !== undefined) parcoursGuides.evenement('note-enregistree', selectedClassId);
     if (currentSaisieIndex < activeClass.eleves.length - 1) {
       setCurrentSaisieIndex(prev => prev + 1);
     } else {
@@ -1707,6 +1709,7 @@ function MastaNoteApp() {
     });
 
     parcoursGuides.evenement('scan-applique', selectedClassId);
+    parcoursGuides.evenement('note-enregistree', selectedClassId);
     const nbMatieres = new Set(writes.map(w => w.mid)).size;
     triggerNotif(`${writes.length} note(s) enregistrée(s) sur ${nbMatieres} matière(s).`, 'success');
     resetScan();
@@ -2725,6 +2728,7 @@ Si une information est illisible ou absente, mets une chaîne vide "" pour ce ch
             {parcoursGuides.actif && parcoursGuides.evaluations.length > 0 && (
               <PanneauParcours
                 evaluations={parcoursGuides.evaluations}
+                classe={parcoursGuides.classeVisee}
                 onAction={agirParcoursGuides}
                 onConfirmer={parcoursGuides.confirmer}
                 onReinitialiser={parcoursGuides.reinitialiser}

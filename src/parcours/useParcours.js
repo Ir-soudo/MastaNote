@@ -35,7 +35,7 @@ function stockageLocal() {
  * Branchement React du moteur de parcours. Toutes les données sont lues, jamais modifiées.
  * Les confirmations manuelles sont rangées par parcours (clé sans classe) ; les événements et la dernière étape, par classe.
  */
-export function useParcours({ classes, selectedClassId, trialClassId, abonnement, scanStatus, cleStockage }) {
+export function useParcours({ classes, selectedClassId, trialClassId, abonnement, scanStatus, notes, cleStockage }) {
   const [progressions, setProgressions] = useState({});
   const ref = useRef({});
 
@@ -47,8 +47,8 @@ export function useParcours({ classes, selectedClassId, trialClassId, abonnement
   }, [cleStockage]);
 
   const contexte = useMemo(
-    () => construireContexte({ classes, selectedClassId, trialClassId, abonnement, scanStatus }),
-    [classes, selectedClassId, trialClassId, abonnement, scanStatus]
+    () => construireContexte({ classes, selectedClassId, trialClassId, abonnement, scanStatus, notes }),
+    [classes, selectedClassId, trialClassId, abonnement, scanStatus, notes]
   );
   const classeId = contexte.classe ? contexte.classe.id : '';
 

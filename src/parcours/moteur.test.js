@@ -164,7 +164,7 @@ test('les fonctions de progression ne modifient jamais leurs arguments', () => {
 });
 
 test('tous les parcours : une progression par parcours et par classe, les parcours sans étape connue sont ignorés', () => {
-  const catalogue = { etapes: CATALOGUE.etapes, parcours: [...CATALOGUE.parcours, { id: 'vide', titre: 'Vide', etapes: ['fantome'] }] };
+  const catalogue = { etapes: CATALOGUE.etapes, parcours: [CATALOGUE.parcours.find((p) => p.id === 'saisie-scan'), { id: 'vide', titre: 'Vide', etapes: ['fantome'] }] };
   const progressions = { [cleProgression('saisie-scan', 'class-1')]: enregistrerEvenement(progressionVide(), 'scan-applique', 9) };
   const tous = evaluerTous(catalogue, ctxClasse(30), progressions, 'class-1');
   assert.deepEqual(tous.map((p) => p.id), ['saisie-scan']);

@@ -42,7 +42,7 @@ test('avec le moteur : l\'étape confirmée avant la création de la classe rest
     trialClassId: 'class-1',
     abonnement: 'actif'
   });
-  const ev = evaluerTous(CATALOGUE, ctx, fusionnerConfirmations(CATALOGUE.parcours, base, 'class-9'), 'class-9')[0];
+  const ev = evaluerTous(CATALOGUE, ctx, fusionnerConfirmations(CATALOGUE.parcours, base, 'class-9'), 'class-9').find((p) => p.id === 'saisie-scan');
   assert.equal(ev.etapes.find((e) => e.id === 'preparer-liste').statut, 'termine');
   assert.equal(ev.etapes.find((e) => e.id === 'creer-classe').statut, 'termine');
   assert.equal(ev.courante, 'importer-liste');

@@ -58,6 +58,34 @@ export const ETAPES = {
     cible: { onglet: 'scan' },
     secours: "Une photo est floue ou une note est mal lue ? Reprenez la photo, ou corrigez la note avant d'enregistrer."
   },
+  'saisir-notes': {
+    libelle: 'Saisir les notes à la voix ou au clavier',
+    phrase: "Dans « Saisie Express », choisissez la matière et l'évaluation, puis dictez ou tapez la note de chaque élève.",
+    prerequis: ['importer-liste'],
+    blocage: 'dur',
+    raisonBlocage: "Chargez d'abord la liste de votre classe : la saisie ne s'ouvre que lorsque la classe a des élèves.",
+    verifier: (ctx) => Boolean(ctx && ctx.classe && ctx.classe.nbNotes > 0 && !ctx.classe.estExemple),
+    evenement: 'note-enregistree',
+    detail: (ctx) => {
+      const n = ctx && ctx.classe && !ctx.classe.estExemple ? ctx.classe.nbNotes || 0 : 0;
+      return n > 0 ? n + (n > 1 ? ' notes enregistrées' : ' note enregistrée') : '';
+    },
+    bouton: 'Ouvrir la saisie',
+    cible: { onglet: 'saisie' },
+    secours: "La dictée ne fonctionne pas sur votre navigateur ? Tapez la note au clavier. Une note doit être comprise entre 0 et 20."
+  },
+  'exporter-notes': {
+    libelle: 'Exporter vers EducMaster',
+    phrase: 'Vérifiez vos notes, puis exportez le fichier à envoyer sur EducMaster.',
+    phraseEssai: 'En mode essai, un seul export gratuit est possible.',
+    prerequis: ['saisir-notes'],
+    blocage: 'doux',
+    raisonBlocage: "Saisissez d'abord vos notes dans « Saisie Express ».",
+    evenement: 'export-educmaster',
+    bouton: 'Exporter',
+    cible: { action: 'exporter-educmaster' },
+    secours: "L'export est refusé ? Vérifiez que la bonne classe est sélectionnée et que votre abonnement est actif."
+  },
   exporter: {
     libelle: 'Exporter vers EducMaster',
     phrase: 'Vérifiez vos notes, puis exportez le fichier à envoyer sur EducMaster.',
@@ -74,10 +102,22 @@ export const ETAPES = {
 
 export const PARCOURS = [
   {
+    id: 'classe-educmaster',
+    titre: 'Créer et charger une classe depuis EducMaster',
+    objectif: 'Créer votre classe et y charger la liste officielle de vos élèves.',
+    etapes: ['preparer-liste', 'creer-classe', 'importer-liste']
+  },
+  {
     id: 'saisie-scan',
     titre: 'Saisir les notes par scan',
     objectif: 'Photographier vos feuilles de notes et les enregistrer sans les retaper.',
     etapes: ['preparer-liste', 'creer-classe', 'importer-liste', 'scanner', 'exporter']
+  },
+  {
+    id: 'saisie-notes',
+    titre: 'Saisir les notes à la voix ou au clavier',
+    objectif: 'Dicter ou taper les notes de chaque élève, puis les exporter vers EducMaster.',
+    etapes: ['preparer-liste', 'creer-classe', 'importer-liste', 'saisir-notes', 'exporter-notes']
   }
 ];
 

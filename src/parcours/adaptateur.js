@@ -28,11 +28,29 @@ export function classeDuParcours({ classes, selectedClassId, trialClassId, isTri
   };
 }
 
-/** Contexte lu par les étapes : { abonnement, classe, scan: { statut } }. */
-export function construireContexte({ classes, selectedClassId, trialClassId, abonnement, scanStatus }) {
+/** Nombre de notes réellement saisies pour une classe : notes[classeId][evaluation][matiere][eleve] = { note, perf }. */
+export function compterNotes(notes, classeId) {
+  const donnees = notes && typeof notes === 'object' ? notes[classeId] : null;
+  if (!donnees || typeof donnees !== 'object') return 0;
+  let n = 0;
+  for (const evaluation of Object.values(donnees)) {
+    if (!evaluation || typeof evaluation !== 'object') continue;
+    for (const matiere of Object.values(evaluation)) {
+      if (!matiere || typeof matiere !== 'object') continue;
+      for (const cellule of Object.values(matiere)) {
+        if (cellule && typeof cellule === 'object' && cellule.note !== undefined && cellule.note !== null && cellule.note !== '') n += 1;
+      }
+    }
+  }
+  return n;
+}
+
+/** Contexte lu par les étapes : { abonnement, classe, scan: { statut } }. La classe porte aussi nbNotes et estExemple. */
+export function construireContexte({ classes, selectedClassId, trialClassId, abonnement, scanStatus, notes }) {
+  const base = classeDuParcours({ classes, selectedClassId, trialClassId, isTrial: abonnement === 'demo' });
   return {
     abonnement: typeof abonnement === 'string' ? abonnement : '',
-    classe: classeDuParcours({ classes, selectedClassId, trialClassId, isTrial: abonnement === 'demo' }),
+    classe: base ? { ...base, nbNotes: compterNotes(notes, base.id), estExemple: base.id === trialClassId } : null,
     scan: { statut: typeof scanStatus === 'string' ? scanStatus : 'idle' }
   };
 }
